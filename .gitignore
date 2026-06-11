@@ -1,0 +1,31 @@
+# MGTV Downloader — 芒果TV视频下载器
+
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+dist/
+.env
+
+# Database
+*.sqlite3
+db.sqlite3
+
+# Downloads
+downloads/
+Videos/
+
+# Cookies
+cookies.txt
+
+# Browser profiles
+browser-login-profile/
+browser-profile-test/
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
