@@ -55,7 +55,7 @@ function Stop-ProcessSafe($p) {
   }
 }
 
-Write-Host '== Bilibili Downloader One-Click Start ==' -ForegroundColor Cyan
+Write-Host '== MangoTV Downloader One-Click Start ==' -ForegroundColor Cyan
 
 $pyInfo = Resolve-PythonCmd
 $pythonExe = $pyInfo[0]
