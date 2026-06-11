@@ -55,6 +55,16 @@ function Stop-ProcessSafe($p) {
   }
 }
 
+function Clear-Port($port) {
+  $connections = Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue
+  foreach ($conn in $connections) {
+    if ($conn.State -eq 'Listen') {
+      Write-Host "  Killing PID $($conn.OwningProcess) on port $port" -ForegroundColor DarkGray
+      Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 Write-Host '== MangoTV Downloader One-Click Start ==' -ForegroundColor Cyan
 
 $pyInfo = Resolve-PythonCmd
@@ -71,8 +81,12 @@ $backendErr = Join-Path $logDir 'backend.err.log'
 $frontendOut = Join-Path $logDir 'frontend.out.log'
 $frontendErr = Join-Path $logDir 'frontend.err.log'
 
+Write-Host '[1/5] Freeing ports 3000 and 8000...' -ForegroundColor Yellow
+Clear-Port 3000
+Clear-Port 8000
+
 if (-not $SkipInstall) {
-  Write-Host '[1/4] Installing/checking backend dependencies...' -ForegroundColor Yellow
+  Write-Host '[2/5] Installing/checking backend dependencies...' -ForegroundColor Yellow
   Push-Location $backendDir
   try {
     & $pythonExe @pythonPrefix -m pip install -r requirements.txt
@@ -80,7 +94,7 @@ if (-not $SkipInstall) {
     Pop-Location
   }
 
-  Write-Host '[2/4] Installing/checking frontend dependencies...' -ForegroundColor Yellow
+  Write-Host '[3/5] Installing/checking frontend dependencies...' -ForegroundColor Yellow
   Push-Location $frontendDir
   try {
     & $npmExe install
@@ -88,10 +102,10 @@ if (-not $SkipInstall) {
     Pop-Location
   }
 } else {
-  Write-Host '[1/4] Skipped dependency install (-SkipInstall)' -ForegroundColor DarkYellow
+  Write-Host '[2/5] Skipped dependency install (-SkipInstall)' -ForegroundColor DarkYellow
 }
 
-Write-Host '[3/4] Starting backend...' -ForegroundColor Yellow
+Write-Host '[4/5] Starting backend...' -ForegroundColor Yellow
 $backendCmd = if ($pythonPrefix.Count -gt 0) {
   '"' + $pythonExe + '" ' + ($pythonPrefix -join ' ') + ' main.py'
 } else {
@@ -100,7 +114,7 @@ $backendCmd = if ($pythonPrefix.Count -gt 0) {
 $backendStart = '/c cd /d "' + $backendDir + '" && ' + $backendCmd + ' 1>>"' + $backendOut + '" 2>>"' + $backendErr + '"'
 $backendProc = Start-Process -FilePath 'cmd.exe' -ArgumentList $backendStart -PassThru
 
-Write-Host '[4/4] Starting frontend...' -ForegroundColor Yellow
+Write-Host '[5/5] Starting frontend...' -ForegroundColor Yellow
 $frontendStart = '/c cd /d "' + $frontendDir + '" && "' + $npmExe + '" run dev -- --host 0.0.0.0 --port 3000 1>>"' + $frontendOut + '" 2>>"' + $frontendErr + '"'
 $frontendProc = Start-Process -FilePath 'cmd.exe' -ArgumentList $frontendStart -PassThru
 
