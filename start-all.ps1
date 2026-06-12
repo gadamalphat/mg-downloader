@@ -81,12 +81,12 @@ $backendErr = Join-Path $logDir 'backend.err.log'
 $frontendOut = Join-Path $logDir 'frontend.out.log'
 $frontendErr = Join-Path $logDir 'frontend.err.log'
 
-Write-Host '[1/5] Freeing ports 3000 and 8000...' -ForegroundColor Yellow
+Write-Host '[1/6] Freeing ports 3000 and 8000...' -ForegroundColor Yellow
 Clear-Port 3000
 Clear-Port 8000
 
 if (-not $SkipInstall) {
-  Write-Host '[2/5] Installing/checking backend dependencies...' -ForegroundColor Yellow
+  Write-Host '[2/6] Installing/checking backend dependencies...' -ForegroundColor Yellow
   Push-Location $backendDir
   try {
     & $pythonExe @pythonPrefix -m pip install -r requirements.txt
@@ -94,7 +94,18 @@ if (-not $SkipInstall) {
     Pop-Location
   }
 
-  Write-Host '[3/5] Installing/checking frontend dependencies...' -ForegroundColor Yellow
+  Write-Host '[3/6] Installing/checking search engine (Puppeteer)...' -ForegroundColor Yellow
+  $searchDir = Join-Path $backendDir 'core'
+  if (Test-Path (Join-Path $searchDir 'package.json')) {
+    Push-Location $searchDir
+    try {
+      & $npmExe install
+    } finally {
+      Pop-Location
+    }
+  }
+
+  Write-Host '[4/6] Installing/checking frontend dependencies...' -ForegroundColor Yellow
   Push-Location $frontendDir
   try {
     & $npmExe install
@@ -102,10 +113,10 @@ if (-not $SkipInstall) {
     Pop-Location
   }
 } else {
-  Write-Host '[2/5] Skipped dependency install (-SkipInstall)' -ForegroundColor DarkYellow
+  Write-Host '[2/6] Skipped dependency install (-SkipInstall)' -ForegroundColor DarkYellow
 }
 
-Write-Host '[4/5] Starting backend...' -ForegroundColor Yellow
+Write-Host '[5/6] Starting backend...' -ForegroundColor Yellow
 $backendCmd = if ($pythonPrefix.Count -gt 0) {
   '"' + $pythonExe + '" ' + ($pythonPrefix -join ' ') + ' main.py'
 } else {
@@ -114,7 +125,7 @@ $backendCmd = if ($pythonPrefix.Count -gt 0) {
 $backendStart = '/c cd /d "' + $backendDir + '" && ' + $backendCmd + ' 1>>"' + $backendOut + '" 2>>"' + $backendErr + '"'
 $backendProc = Start-Process -FilePath 'cmd.exe' -ArgumentList $backendStart -PassThru
 
-Write-Host '[5/5] Starting frontend...' -ForegroundColor Yellow
+Write-Host '[6/6] Starting frontend...' -ForegroundColor Yellow
 $frontendStart = '/c cd /d "' + $frontendDir + '" && "' + $npmExe + '" run dev -- --host 0.0.0.0 --port 3000 1>>"' + $frontendOut + '" 2>>"' + $frontendErr + '"'
 $frontendProc = Start-Process -FilePath 'cmd.exe' -ArgumentList $frontendStart -PassThru
 

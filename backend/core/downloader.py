@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 from typing import Callable, Optional
@@ -13,6 +14,9 @@ from typing import Callable, Optional
 import yt_dlp
 
 from core.database import get_cookie_file
+
+# Path to the Puppeteer search script (Node.js)
+SEARCH_SCRIPT = os.path.join(os.path.dirname(__file__), "mgtv_search.js")
 
 # ── MGTV URL Patterns ────────────────────────────────────────────
 MGTV_EPISODE_NEW = re.compile(
@@ -249,15 +253,40 @@ def merge_ui_filters(parsed_filters: dict, ui_filters: Optional[dict]) -> dict:
 
 # ── MGTV Search ───────────────────────────────────────────────────
 
-def fetch_mgtv_search(
+# MGTV does not expose a public JSON search API.
+# We use a Puppeteer-driven headless Chrome to render the search page
+# and extract results from the DOM. The Node.js bridge script
+# (mgtv_search.js) handles the browser lifecycle.
+
+SEARCH_NODE_CMD: Optional[str] = None
+
+
+def _resolve_node() -> Optional[str]:
+    """Find the Node.js executable path, cached after first lookup."""
+    global SEARCH_NODE_CMD
+    if SEARCH_NODE_CMD is not None:
+        return SEARCH_NODE_CMD
+    node = shutil.which("node")
+    if not node:
+        node = shutil.which("node.exe")
+    SEARCH_NODE_CMD = node or None
+    return SEARCH_NODE_CMD
+
+
+async def fetch_mgtv_search(
     query: str, limit: int, search_type: str = "global", ui_filters: Optional[dict] = None
 ) -> list[dict]:
     """
-    Search MGTV using yt-dlp's built-in search + filter mechanism.
+    Search MGTV using Puppeteer-driven headless Chrome.
 
-    MGTV does not have a well-documented public JSON search API like Bilibili.
-    We use yt-dlp's `mgtvsearch:` prefix (if available) or fall back to
-    extracting info from the search results page.
+    Calls a Node.js subprocess (mgtv_search.js) that:
+    1. Launches headless Chromium via Puppeteer
+    2. Navigates to so.mgtv.com/so?k=<keyword>
+    3. Waits for client-side JS to render search results
+    4. Extracts album/video links from the DOM
+    5. Returns structured JSON
+
+    Falls back to URL direct parsing if the input looks like a URL.
     """
     parsed_query, parsed_type, filters = parse_search_query(query, search_type)
     filters = merge_ui_filters(filters, ui_filters)
@@ -265,61 +294,54 @@ def fetch_mgtv_search(
     if not parsed_query:
         return []
 
-    keyword = quote_plus(parsed_query)
-    page_size = max(1, min(limit, 50))
+    # Shortcut: if query looks like a URL, go direct
+    direct = parse_direct_candidate(parsed_query)
+    if direct:
+        result = _to_candidate(direct, parsed_type)
+        return [result] if result else []
 
-    # Strategy 1: Try MGTV's internal search API
-    search_api = f"https://search.api.mgtv.com/search?q={keyword}&type=&page=1&pageSize={page_size}"
-    try:
-        req = Request(
-            search_api,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Referer": "https://www.mgtv.com/",
-            },
-        )
-        with urlopen(req, timeout=12) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except Exception:
+    node = _resolve_node()
+    if not node:
         return []
 
-    items = []
-    data = payload.get("data") or {}
-    results = data.get("results") or data.get("list") or []
+    limit = max(1, min(int(limit), 50))
 
-    for row in results:
-        vid = str(row.get("video_id") or row.get("vid") or row.get("id") or "")
-        if not vid:
-            continue
-        title = strip_html(str(row.get("title") or row.get("name") or ""))
-        items.append(
-            build_candidate_item(
-                {
-                    "id": vid,
-                    "title": title,
-                    "url": f"https://www.mgtv.com/b/{vid}.html",
-                    "vid": vid,
-                    "source_type": parsed_type if parsed_type != "global" else "video",
-                    "cover": normalize_candidate_url(str(row.get("cover") or row.get("image") or row.get("thumbnail") or "")),
-                    "duration": seconds_from_duration(row.get("duration") or 0),
-                }
+    loop = asyncio.get_event_loop()
+
+    def _run_search() -> list[dict]:
+        try:
+            proc = subprocess.run(
+                [node, SEARCH_SCRIPT, parsed_query],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                cwd=os.path.dirname(SEARCH_SCRIPT),
             )
-        )
+            if proc.returncode != 0:
+                return []
+            out = (proc.stdout or "").strip()
+            if not out:
+                return []
+            payload = json.loads(out)
+            items = payload.get("items", [])
+            if not items:
+                return []
+            return [
+                build_candidate_item(item, "search")
+                for item in items[:limit]
+            ]
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
+            return []
 
-    # Filter by type if specified
-    if parsed_type != "global":
-        # Type filtering based on the search facet
-        pass
+    return await loop.run_in_executor(None, _run_search)
 
-    # Apply keyword filter
-    if parsed_query:
-        kw = parsed_query.lower()
-        items = [
-            it for it in items
-            if kw in (it.get("title", "").lower())
-        ]
 
-    return items[:limit]
+def _to_candidate(item: dict, source_type: str) -> dict:
+    if source_type and source_type != "global":
+        item["source_type"] = source_type
+    return build_candidate_item(item, "search")
 
 
 async def search_picker_candidates(
@@ -348,9 +370,7 @@ async def search_picker_candidates(
 
     loop = asyncio.get_event_loop()
     try:
-        items = await loop.run_in_executor(
-            None, fetch_mgtv_search, parsed_query, safe_limit, parsed_type, filters
-        )
+        items = await fetch_mgtv_search(parsed_query, safe_limit, parsed_type, filters)
     except Exception as exc:
         raise RuntimeError(f"Search failed: {exc}") from exc
 
@@ -616,6 +636,12 @@ async def resolve_picker_source(url: str) -> dict:
     """Resolve an MGTV URL into a standard picker model with episode list."""
     loop = asyncio.get_event_loop()
 
+    # Handle /h/ album URLs — yt-dlp MGTVIE only supports /b/ and /v/ (single videos)
+    album_match = re.search(r"mgtv\.com/h/(?P<album_id>\d+)\.html", url, re.IGNORECASE)
+    if album_match:
+        album_id = album_match.group("album_id")
+        return await _resolve_album(album_id, url)
+
     async def _opts():
         ydl_opts = {
             "quiet": True,
@@ -663,6 +689,103 @@ async def resolve_picker_source(url: str) -> dict:
         "source_url": source_url,
         "title": info.get("title", "") or "未命名来源",
         "thumbnail": info.get("thumbnail", "") or (items[0]["thumbnail"] if items else ""),
+        "total": len(items),
+        "items": items,
+    }
+
+
+async def _resolve_album(album_id: str, url: str) -> dict:
+    """Fetch episode list for an MGTV album (/h/{album_id}.html) via the list/master API."""
+    api = f"https://pcweb.api.mgtv.com/list/master?allowedRC=1&cid={album_id}&pn=1&ps=100&platform=4&src=mgtv&_support=10000000"
+    loop = asyncio.get_event_loop()
+
+    def _fetch():
+        from urllib.request import Request, urlopen as _urlopen
+        req = Request(
+            api,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Referer": "https://www.mgtv.com/",
+            },
+        )
+        with _urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    try:
+        payload = await loop.run_in_executor(None, _fetch)
+    except Exception as exc:
+        raise RuntimeError(f"无法获取剧集列表: {exc}") from exc
+
+    data = payload.get("data", {})
+    episode_list = data.get("list") or []
+
+    # Also try the showlist API for variety shows
+    if not episode_list:
+        api2 = f"https://pcweb.api.mgtv.com/variety/showlist?allowedRC=1&collection_id={album_id}&page=1&_support=10000000"
+
+        def _fetch2():
+            from urllib.request import Request, urlopen as _urlopen
+            req = Request(
+                api2,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Referer": "https://www.mgtv.com/",
+                },
+            )
+            with _urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        try:
+            payload2 = await loop.run_in_executor(None, _fetch2)
+            data2 = payload2.get("data", {})
+            episode_list = data2.get("list") or []
+        except Exception:
+            pass
+
+    items: list[dict] = []
+    for index, ep in enumerate(episode_list):
+        video_id = str(ep.get("video_id") or ep.get("clip_id") or "")
+        title = ep.get("t1") or ep.get("title") or f"第 {index + 1} 集"
+        ep_url = ep.get("url", "")
+        # Normalize relative URLs to absolute
+        if ep_url and ep_url.startswith("/"):
+            ep_url = f"https://www.mgtv.com{ep_url}"
+        if not ep_url and video_id:
+            ep_url = f"https://www.mgtv.com/b/{album_id}/{video_id}.html"
+        img = ep.get("img") or ep.get("image") or ep.get("thumbnail") or ""
+        # Duration: "111:37" → seconds
+        duration_str = ep.get("time") or ep.get("duration") or "0"
+        duration = seconds_from_duration(duration_str)
+
+        items.append({
+            "order": index,
+            "id": video_id,
+            "title": title,
+            "url": ep_url,
+            "duration": duration,
+            "thumbnail": img,
+        })
+
+    if not items:
+        raise RuntimeError("无法获取剧集列表，请确认链接是否正确")
+
+    # Try to get album title — fall back to first episode's t3 (full title) or container name
+    title = data.get("title") or data.get("t1") or ""
+    if not title and episode_list:
+        first = episode_list[0]
+        title = first.get("t3") or first.get("t1") or ""
+        if title:
+            # "大侦探第十一季 14案：xxx" → extract "大侦探第十一季"
+            title = title.split(" ")[0].split("：")[0].split(":")[0]
+    if not title:
+        title = f"芒果TV 剧集 {album_id}"
+
+    return {
+        "source_type": "album",
+        "source_title": title,
+        "source_url": url,
+        "title": title,
+        "thumbnail": items[0].get("thumbnail", ""),
         "total": len(items),
         "items": items,
     }
