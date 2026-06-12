@@ -314,6 +314,8 @@ async def execute_task(task_id: int, retry_failed_only: bool = False):
                         output_dir=download_path,
                         quality=quality_used,
                         progress_callback=progress_callback,
+                        custom_title=title,
+                        episode_order=item.get("item_order", index + 1),
                     )
                     success = True
                     completed_new += 1

@@ -572,7 +572,7 @@ async def make_ydl_opts(
     opts = {
         "format": build_format_spec(quality),
         "outtmpl": os.path.join(output_dir, "%(title)s.%(id)s.%(ext)s"),
-        "restrictfilenames": True,
+        "restrictfilenames": False,
         "writethumbnail": True,
         "thumbnail_format": "jpg",
         # MGTV needs proper Referer header
@@ -819,24 +819,55 @@ async def download_video(
     output_dir: str,
     quality: str = "1080",
     progress_callback: Optional[Callable] = None,
+    custom_title: str = "",
+    episode_order: int = 0,
 ) -> dict:
-    """Download a single MGTV video."""
+    """Download a single MGTV video.
+
+    Args:
+        custom_title: Preferred title for the output file (e.g. from album episode list).
+                      Falls back to yt-dlp's extracted title if empty.
+        episode_order: Zero-based episode index, used for filename prefix like E01.
+    """
     loop = asyncio.get_running_loop()
     os.makedirs(output_dir, exist_ok=True)
     progress = DownloadProgress(progress_callback, loop=loop)
     ydl_opts = await make_ydl_opts(output_dir, quality, progress=progress, noplaylist=True)
 
+    def _sanitize_filename(name: str) -> str:
+        """Replace characters invalid in Windows filenames."""
+        for ch in r'<>:"/\|?*':
+            name = name.replace(ch, '_')
+        return name[:120]  # Keep reasonable length
+
     def _download():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            ydl_title = info.get("title", "")
             filename = ydl.prepare_filename(info)
             # yt-dlp may add .mp4 extension when merging
             if not os.path.exists(filename) and has_ffmpeg():
                 mp4_name = os.path.splitext(filename)[0] + ".mp4"
                 if os.path.exists(mp4_name):
                     filename = mp4_name
+
+            # Rename to include episode order + proper title
+            if custom_title and os.path.exists(filename):
+                ext = os.path.splitext(filename)[1] or ".mp4"
+                dir_name = os.path.dirname(filename)
+                safe_title = _sanitize_filename(custom_title)
+                if episode_order > 0:
+                    new_name = os.path.join(dir_name, f"E{episode_order:02d}_{safe_title}{ext}")
+                else:
+                    new_name = os.path.join(dir_name, f"{safe_title}{ext}")
+                try:
+                    os.rename(filename, new_name)
+                    filename = new_name
+                except OSError:
+                    pass  # Keep original name if rename fails
+
             return {
-                "title": info.get("title", ""),
+                "title": custom_title or ydl_title,
                 "video_id": info.get("id", ""),
                 "file_path": filename,
                 "thumbnail": info.get("thumbnail", ""),
